@@ -564,7 +564,74 @@ jobs:
 
           echo "INCY deeplinks generated"
 
-      # 10) Create release
+      
+      # 10) Prepare all non-empty release assets
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          DEST="build/release-assets"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+
+          # Required release assets
+          required=(
+            build/direct/*.srs
+            build/proxy/*.srs
+            build/incy-add.txt
+            build/incy-onadd.txt
+            build/proxy-domains.json
+            build/direct-domains.json
+            rulesets/shadowrocket/direct/*.list
+            rulesets/shadowrocket/proxy/*.list
+            rulesets/singbox/direct/*.json
+            rulesets/singbox/proxy/*.json
+            onexray-routing.json
+            direct-domains.txt
+            proxy-domains.txt
+          )
+
+          count=0
+
+          for pattern in "${required[@]}"; do
+            matches=( $pattern )
+
+            if [ ${#matches[@]} -eq 0 ]; then
+              echo "::error::Required release asset not found: $pattern"
+              exit 1
+            fi
+
+            for file in "${matches[@]}"; do
+              if [ ! -s "$file" ]; then
+                echo "::error::Required release asset is empty: $file"
+                exit 1
+              fi
+
+              cp "$file" "$DEST/"
+              echo "Added: $file"
+              count=$((count + 1))
+            done
+          done
+
+          # Optional IP lists: include only if they contain entries.
+          for file in direct-ip.txt proxy-ip.txt; do
+            if [ -s "$file" ]; then
+              cp "$file" "$DEST/"
+              echo "Added: $file"
+              count=$((count + 1))
+            else
+              echo "Skipping empty optional asset: $file"
+            fi
+          done
+
+          echo "Prepared $count release assets"
+          ls -lh "$DEST"
+
+          test "$count" -gt 0
+
+      # 11) Create release
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
@@ -573,18 +640,4 @@ jobs:
           body_path: RELEASE.md
           make_latest: true
           files: |
-            build/direct/direct-*.srs
-            build/incy-add.txt
-            build/incy-onadd.txt
-            build/proxy/proxy-*.srs
-            build/proxy-domains.json
-            build/direct-domains.json
-            rulesets/shadowrocket/direct/direct-*.list
-            rulesets/shadowrocket/proxy/proxy-*.list
-            singbox/*.json
-            shadowrocket/*.conf
-            onexray-routing.json
-            direct-domains.txt
-            proxy-domains.txt
-            direct-ip.txt
-            proxy-ip.txt
+            build/release-assets/*
