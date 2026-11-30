@@ -96,6 +96,172 @@ jobs:
             echo "${dir}: $(wc -l < "${dir}-domains.txt") domains"
           done
 
+      # 1c) 
+      # OneXray: split source entries into domains and IP/CIDR,
+      # then generate plain TXT lists and routing profile.
+      - name: Generate OneXray routing profile and plain lists
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p build
+
+          python3 <<'PY'
+          import ipaddress
+          import json
+          import re
+          from pathlib import Path
+
+          result = {
+              "direct": {"domains": set(), "ips": set()},
+              "proxy": {"domains": set(), "ips": set()},
+          }
+
+          prefixes = (
+              "DOMAIN-SUFFIX,",
+              "DOMAIN,",
+              "IP-CIDR,",
+              "IP-CIDR6,",
+          )
+
+          for mode in ("direct", "proxy"):
+              files = sorted(Path(f"rulesets/source/{mode}").glob("*.txt"))
+
+              if not files:
+                  raise SystemExit(f"ERROR: no source files in {mode}")
+
+              for file in files:
+                  for raw in file.read_text(encoding="utf-8").splitlines():
+                      line = raw.strip()
+
+                      if not line or line.startswith("#"):
+                          continue
+
+                      line = line.split("#", 1)[0].strip()
+
+                      for prefix in prefixes:
+                          if line.upper().startswith(prefix):
+                              line = line[len(prefix):].strip()
+                              break
+
+                      # Remove Shadowrocket-style options after the address.
+                      line = line.split(",", 1)[0].strip()
+
+                      if not line:
+                          continue
+
+                      # Detect IPv4, IPv6 and CIDR networks.
+                      try:
+                          network = ipaddress.ip_network(line, strict=False)
+                          result[mode]["ips"].add(str(network))
+                          continue
+                      except ValueError:
+                          pass
+
+                      # Normalize domain names.
+                      domain = line.lower().rstrip(".").lstrip(".")
+
+                      if domain.startswith("domain:"):
+                          domain = domain[7:]
+
+                      if (
+                          not domain
+                          or "/" in domain
+                          or ":" in domain
+                          or " " in domain
+                          or not re.fullmatch(
+                              r"(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*",
+                              domain,
+                          )
+                      ):
+                          raise SystemExit(
+                              f"ERROR: unsupported source entry in {file}: {raw}"
+                          )
+
+                      result[mode]["domains"].add(domain)
+
+          # Write plain TXT files without quotes or rule prefixes.
+          for mode in ("direct", "proxy"):
+              for kind in ("domains", "ips"):
+                  filename = f"{mode}-{kind[:-1] if kind.endswith('s') else kind}.txt"
+
+                  # domains -> domain, ips -> ip
+                  if kind == "domains":
+                      filename = f"{mode}-domains.txt"
+                  else:
+                      filename = f"{mode}-ip.txt"
+
+                  values = sorted(result[mode][kind])
+                  Path(filename).write_text(
+                      "".join(value + "\n" for value in values),
+                      encoding="utf-8",
+                  )
+
+                  print(f"{filename}: {len(values)} entries")
+
+          # Build OneXray normal custom routing configuration.
+          rules = []
+
+          for mode, label, action in (
+              ("direct", "Direct domains", "direct"),
+              ("proxy", "Proxy domains", "proxy"),
+          ):
+              domains = sorted(result[mode]["domains"])
+              if domains:
+                  rule = {
+                      "ruleTag": label,
+                      "domain": [f"domain:{d}" for d in domains],
+                  }
+                  if action == "direct":
+                      rule["outboundTag"] = "direct"
+                  else:
+                      rule["balancerTag"] = "proxy"
+                  rules.append(rule)
+
+          for mode, label, action in (
+              ("direct", "Direct IP", "direct"),
+              ("proxy", "Proxy IP", "proxy"),
+          ):
+              ips = sorted(result[mode]["ips"])
+              if ips:
+                  rule = {
+                      "ruleTag": label,
+                      "ip": ips,
+                  }
+                  if action == "direct":
+                      rule["outboundTag"] = "direct"
+                  else:
+                      rule["balancerTag"] = "proxy"
+                  rules.append(rule)
+
+          if not rules:
+              raise SystemExit("ERROR: no valid domains or IP networks found")
+
+          profile = {
+              "name": "Custom Routing",
+              "outbounds": [{}, {}],
+              "routing": {
+                  "domainStrategy": "IPIfNonMatch",
+                  "rules": rules,
+              },
+          }
+
+          Path("onexray-routing.json").write_text(
+              json.dumps(profile, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          # Validate JSON and report totals.
+          check = json.loads(Path("onexray-routing.json").read_text())
+          assert check["routing"]["rules"]
+
+          print("OneXray profile generated: onexray-routing.json")
+          print(f"Direct domains: {len(result['direct']['domains'])}")
+          print(f"Proxy domains:  {len(result['proxy']['domains'])}")
+          print(f"Direct IP:      {len(result['direct']['ips'])}")
+          print(f"Proxy IP:       {len(result['proxy']['ips'])}")
+          PY
+
       # 2) INCY profile
       - name: Generate INCY proxy routing profile
         shell: bash
@@ -364,6 +530,7 @@ jobs:
           test -s proxy-domains.txt
           test -s direct-domains.txt
 
+      #
       - name: Commit INCY profiles and domain lists to main
         run: |
           set -euo pipefail
@@ -371,7 +538,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add proxy-domains.json direct-domains.json proxy-domains.txt direct-domains.txt
+          git add proxy-domains.json direct-domains.json proxy-domains.txt direct-domains.txt direct-ip.txt proxy-ip.txt onexray-routing.json
 
           if git diff --cached --quiet; then
             echo "INCY profiles and domain lists have no changes"
@@ -416,3 +583,8 @@ jobs:
             rulesets/shadowrocket/proxy/proxy-*.list
             singbox/*.json
             shadowrocket/*.conf
+            onexray-routing.json
+            direct-domains.txt
+            proxy-domains.txt
+            direct-ip.txt
+            proxy-ip.txt
